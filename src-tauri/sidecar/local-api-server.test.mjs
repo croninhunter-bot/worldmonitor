@@ -928,6 +928,16 @@ test('uses asynchronous pinned lookup callback for handler global fetches (#3549
     OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
     OLLAMA_API_URL: process.env.OLLAMA_API_URL,
     LLM_API_URL: process.env.LLM_API_URL,
+    // A proxy configured on the host running the tests (e.g. a local Clash
+    // instance) would send this pinned-lookup request through the proxy
+    // branch instead, where there's no `lookup` option to assert on — clear
+    // it so the test is deterministic regardless of the host environment.
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    http_proxy: process.env.http_proxy,
+    https_proxy: process.env.https_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
   };
   let lookupCallbackWasSync = null;
 
@@ -935,6 +945,12 @@ test('uses asynchronous pinned lookup callback for handler global fetches (#3549
   delete process.env.OPENROUTER_API_KEY;
   delete process.env.OLLAMA_API_URL;
   delete process.env.LLM_API_URL;
+  delete process.env.HTTP_PROXY;
+  delete process.env.HTTPS_PROXY;
+  delete process.env.http_proxy;
+  delete process.env.https_proxy;
+  delete process.env.NO_PROXY;
+  delete process.env.no_proxy;
 
   https.request = (options, onResponse) => {
     assert.equal(options.hostname, '93.184.216.34');
@@ -1011,12 +1027,27 @@ test('uses IPv4 sidecar fetch for allowed private-network LLM probes (#3549)', a
     OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
     OLLAMA_API_URL: process.env.OLLAMA_API_URL,
     LLM_API_URL: process.env.LLM_API_URL,
+    // See the sibling pinned-lookup test above: a host-level proxy would
+    // reroute this mocked ollama.test request through the proxy branch and
+    // the http.request mock's hostname assertion would never fire.
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    http_proxy: process.env.http_proxy,
+    https_proxy: process.env.https_proxy,
+    NO_PROXY: process.env.NO_PROXY,
+    no_proxy: process.env.no_proxy,
   };
   let sawOllamaProbe = false;
 
   delete process.env.GROQ_API_KEY;
   delete process.env.OPENROUTER_API_KEY;
   delete process.env.LLM_API_URL;
+  delete process.env.HTTP_PROXY;
+  delete process.env.HTTPS_PROXY;
+  delete process.env.http_proxy;
+  delete process.env.https_proxy;
+  delete process.env.NO_PROXY;
+  delete process.env.no_proxy;
   process.env.OLLAMA_API_URL = 'http://ollama.test:11434';
 
   http.request = (options, onResponse) => {
@@ -1072,6 +1103,183 @@ test('uses IPv4 sidecar fetch for allowed private-network LLM probes (#3549)', a
     }
     await app.close();
     await localApi.cleanup();
+  }
+});
+
+function withEnv(vars, fn) {
+  const snapshot = {};
+  for (const key of Object.keys(vars)) snapshot[key] = process.env[key];
+  for (const [key, value] of Object.entries(vars)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  return (async () => {
+    try {
+      return await fn();
+    } finally {
+      for (const [key, value] of Object.entries(snapshot)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  })();
+}
+
+test('routes http:// fetches through HTTP_PROXY using an absolute-URI request line (#outbound-proxy)', async () => {
+  let seenRequest = null;
+  const proxy = createServer((req, res) => {
+    seenRequest = { method: req.method, url: req.url, host: req.headers.host };
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await listen(proxy);
+  const proxyPort = proxy.address().port;
+
+  await withEnv({
+    HTTP_PROXY: `http://127.0.0.1:${proxyPort}`,
+    HTTPS_PROXY: undefined,
+    NO_PROXY: undefined,
+  }, async () => {
+    const localApi = await setupApiDir({
+      'proxied.js': `
+        export default async function handler() {
+          const upstream = await fetch('http://target.invalid/data');
+          const payload = await upstream.text();
+          return new Response(payload, { status: upstream.status, headers: { 'content-type': 'application/json' } });
+        }
+      `,
+    });
+    const app = await createLocalApiServer({
+      port: 0,
+      apiDir: localApi.apiDir,
+      logger: { log() { }, warn() { }, error() { } },
+    });
+    const { port } = await app.start();
+    try {
+      const response = await authFetch(`http://127.0.0.1:${port}/api/proxied`);
+      assert.equal(response.status, 200);
+      assert.ok(seenRequest, 'expected the mock proxy to receive a request');
+      assert.equal(seenRequest.method, 'GET');
+      assert.equal(seenRequest.url, 'http://target.invalid/data');
+      assert.equal(seenRequest.host, 'target.invalid');
+    } finally {
+      await app.close();
+      await localApi.cleanup();
+    }
+  });
+  await new Promise((resolve) => proxy.close(resolve));
+});
+
+test('tunnels https:// fetches through HTTPS_PROXY via CONNECT (#outbound-proxy)', async () => {
+  let sawConnect = null;
+  const proxy = net.createServer((socket) => {
+    let buf = '';
+    socket.on('data', function onData(chunk) {
+      buf += chunk.toString('latin1');
+      if (!buf.includes('\r\n\r\n')) return;
+      socket.removeListener('data', onData);
+      const requestLine = buf.split('\r\n')[0];
+      sawConnect = requestLine;
+      // Deliberately don't answer 200 — the point of this test is to prove
+      // ipv4Fetch actually attempted the CONNECT tunnel (the request-line
+      // capture above) rather than falling through to the direct-pinned
+      // path, not to stand up a full man-in-the-middle TLS proxy here.
+      socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    });
+  });
+  await listen(proxy);
+  const proxyPort = proxy.address().port;
+
+  await withEnv({
+    HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`,
+    HTTP_PROXY: undefined,
+    NO_PROXY: undefined,
+  }, async () => {
+    const localApi = await setupApiDir({
+      'proxied.js': `
+        export default async function handler() {
+          try {
+            await fetch('https://target.invalid/data');
+            return new Response('unexpected success', { status: 500 });
+          } catch (e) {
+            return new Response(JSON.stringify({ threw: true, message: String(e.message || e) }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+        }
+      `,
+    });
+    const app = await createLocalApiServer({
+      port: 0,
+      apiDir: localApi.apiDir,
+      logger: { log() { }, warn() { }, error() { } },
+    });
+    const { port } = await app.start();
+    try {
+      const response = await authFetch(`http://127.0.0.1:${port}/api/proxied`);
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.equal(body.threw, true);
+      assert.equal(sawConnect, 'CONNECT target.invalid:443 HTTP/1.1');
+    } finally {
+      await app.close();
+      await localApi.cleanup();
+    }
+  });
+  await new Promise((resolve) => proxy.close(resolve));
+});
+
+test('NO_PROXY bypasses the proxy branch for matching hosts (#outbound-proxy)', async () => {
+  const originalHttpsRequest = https.request;
+  let sawLookup = false;
+  https.request = (options, onResponse) => {
+    sawLookup = typeof options.lookup === 'function';
+    const req = new EventEmitter();
+    req.setTimeout = () => {};
+    req.write = () => {};
+    req.destroy = () => {};
+    req.end = () => {
+      setImmediate(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.statusMessage = 'OK';
+        res.headers = { 'content-type': 'application/json' };
+        onResponse(res);
+        res.emit('data', Buffer.from(JSON.stringify({ ok: true })));
+        res.emit('end');
+      });
+    };
+    return req;
+  };
+
+  try {
+    await withEnv({
+      HTTPS_PROXY: 'http://127.0.0.1:1', // deliberately unreachable — must never be dialed
+      NO_PROXY: '93.184.216.34',
+    }, async () => {
+      const localApi = await setupApiDir({
+        'proxied.js': `
+          export default async function handler() {
+            const upstream = await fetch('https://93.184.216.34/data');
+            return new Response(await upstream.text(), { status: upstream.status, headers: { 'content-type': 'application/json' } });
+          }
+        `,
+      });
+      const app = await createLocalApiServer({
+        port: 0,
+        apiDir: localApi.apiDir,
+        logger: { log() { }, warn() { }, error() { } },
+      });
+      const { port } = await app.start();
+      try {
+        const response = await authFetch(`http://127.0.0.1:${port}/api/proxied`);
+        assert.equal(response.status, 200);
+        assert.equal(sawLookup, true, 'NO_PROXY-excluded host should still take the direct pinned-lookup path');
+      } finally {
+        await app.close();
+        await localApi.cleanup();
+      }
+    });
+  } finally {
+    https.request = originalHttpsRequest;
   }
 });
 

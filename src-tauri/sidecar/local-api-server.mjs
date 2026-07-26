@@ -5,7 +5,7 @@ import { createHmac } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
-import { isIP } from 'node:net';
+import net, { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import { brotliCompress, gzipSync } from 'node:zlib';
 import path from 'node:path';
@@ -190,16 +190,96 @@ function isAllowedPrivateSidecarFetch(url) {
   return sidecarAllowedPrivateFetchOrigins.has(url.origin);
 }
 
-async function assertSafeSidecarFetchUrl(url) {
+async function assertSafeSidecarFetchUrl(url, { skipDnsCheck = false } = {}) {
   if (isAllowedPrivateSidecarFetch(url)) {
     return { safe: true, resolvedAddresses: [url.hostname] };
   }
 
-  const safety = await isSafeUrl(url.toString());
+  const safety = await isSafeUrl(url.toString(), { skipDnsCheck });
   if (!safety.safe) {
     throw makeSsrfBlockedError(safety.reason, url.toString());
   }
   return safety;
+}
+
+// ── Outbound proxy support ──────────────────────────────────────────────
+// Self-hosted deployments behind a system-wide proxy (Clash and similar
+// TUN-mode tools) can end up with DNS answers rewritten to the proxy's own
+// fake-IP range — which is indistinguishable, from here, from a hostname
+// that genuinely resolves to a bogus/private address. isSafeUrl's DNS
+// rebinding check would reject every one of those lookups as unsafe, even
+// though the "private-looking" address is just the proxy's own resolver
+// hint and the real connection never touches it.
+//
+// When HTTP_PROXY/HTTPS_PROXY is set, we trust that operator-configured
+// proxy to make its own (safe) connection decision, so the DNS-rebinding
+// check is skipped for proxied requests — see isSafeUrlStructural below.
+// The protocol/credentials/literal-hostname checks that don't depend on
+// DNS still run unconditionally. Deployments that don't set these env
+// vars (e.g. the hosted worldmonitor.app) are completely unaffected.
+function noProxyMatches(hostname) {
+  const raw = process.env.NO_PROXY || process.env.no_proxy || '';
+  return raw.split(',').map((s) => s.trim()).filter(Boolean).some((entry) => {
+    if (entry === '*') return true;
+    const bare = entry.replace(/^\./, '');
+    return hostname === bare || hostname.endsWith(`.${bare}`);
+  });
+}
+
+function getProxyForUrl(url) {
+  if (noProxyMatches(url.hostname)) return null;
+  const envKey = url.protocol === 'https:' ? 'HTTPS_PROXY' : 'HTTP_PROXY';
+  const raw = process.env[envKey] || process.env[envKey.toLowerCase()];
+  if (!raw) return null;
+  try {
+    const proxyUrl = new URL(raw);
+    if (proxyUrl.protocol !== 'http:') return null; // only plain-HTTP proxies (CONNECT) are supported
+    return proxyUrl;
+  } catch {
+    return null;
+  }
+}
+
+// Opens a TCP connection to the proxy and issues an HTTP CONNECT to tunnel
+// to targetHost:targetPort. Resolves with the raw (still-plaintext) socket
+// once the proxy answers "200 Connection Established" — the caller is
+// responsible for the TLS handshake on top of it (https.request's
+// createConnection does this automatically for https:// requests).
+function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(Number(proxyUrl.port) || 80, proxyUrl.hostname);
+    let settled = false;
+    const settle = (fn, v) => { if (settled) return; settled = true; fn(v); };
+    socket.once('error', (e) => settle(reject, e));
+    socket.once('connect', () => {
+      socket.write(
+        `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\n` +
+        `Host: ${targetHost}:${targetPort}\r\n` +
+        'Proxy-Connection: Keep-Alive\r\n\r\n',
+      );
+    });
+    let buf = '';
+    function onData(chunk) {
+      buf += chunk.toString('latin1');
+      const headerEnd = buf.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return;
+      socket.removeListener('data', onData);
+      const statusLine = buf.slice(0, buf.indexOf('\r\n'));
+      const match = /^HTTP\/1\.[01] (\d+)/.exec(statusLine);
+      const status = match ? Number(match[1]) : 0;
+      if (status !== 200) {
+        socket.destroy();
+        settle(reject, new Error(`Proxy CONNECT to ${targetHost}:${targetPort} failed: ${statusLine || 'no response'}`));
+        return;
+      }
+      // Anything after \r\n\r\n is already tunnel payload (unlikely for a
+      // freshly-established CONNECT, but don't drop it if present).
+      const rest = buf.slice(headerEnd + 4);
+      if (rest) socket.unshift(Buffer.from(rest, 'latin1'));
+      settle(resolve, socket);
+    }
+    socket.on('data', onData);
+  });
 }
 
 globalThis.fetch = async function ipv4Fetch(input, init) {
@@ -208,13 +288,14 @@ globalThis.fetch = async function ipv4Fetch(input, init) {
   try { url = new URL(typeof input === 'string' ? input : input.url); } catch { return _originalFetch(input, init); }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return _originalFetch(input, init);
   const allowPrivateNetwork = init?.[ALLOW_PRIVATE_NETWORK_FETCH] === true;
+  const isPrivateSidecarFetch = isAllowedPrivateSidecarFetch(url);
+  const proxyUrl = isPrivateSidecarFetch ? null : getProxyForUrl(url);
   const safety = allowPrivateNetwork
     ? { safe: true, resolvedAddresses: [url.hostname] }
-    : await assertSafeSidecarFetchUrl(url);
+    : await assertSafeSidecarFetchUrl(url, { skipDnsCheck: !!proxyUrl });
   if (url.hostname.includes('finance.yahoo.com')) await sidecarYahooGate();
   await acquireUpstreamSlot();
   try {
-    const mod = url.protocol === 'https:' ? https : http;
     const method = init?.method || (isRequest ? input.method : 'GET');
     const body = await resolveRequestBody(input, init, method, isRequest);
     const headers = {};
@@ -224,20 +305,52 @@ globalThis.fetch = async function ipv4Fetch(input, init) {
         : Array.isArray(rawHeaders) ? Object.fromEntries(rawHeaders) : rawHeaders;
       Object.assign(headers, h);
     }
-    const pinned = isAllowedPrivateSidecarFetch(url) ? null : pickPinnedAddress(safety.resolvedAddresses);
-    const requestOptions = {
-      hostname: url.hostname,
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
-      path: url.pathname + url.search,
-      method,
-      headers,
-      // Default to IPv4 (broken-IPv6 servers like EIA/NASA FIRMS); when we
-      // pinned a specific address, use its family so http(s).request and the
-      // lookup callback agree.
-      family: pinned?.family ?? 4,
-    };
-    if (pinned) {
-      requestOptions.lookup = makePinnedLookup(pinned.address, pinned.family);
+    let mod = url.protocol === 'https:' ? https : http;
+    let requestOptions;
+    if (proxyUrl) {
+      // Proxied path: the proxy owns DNS resolution and the outbound TCP
+      // connection, so there's no address left for us to pin. HTTPS tunnels
+      // through the proxy via CONNECT and lets mod.request perform the TLS
+      // handshake on top of that tunnel (hostname/port/SNI still target the
+      // real destination, so certificate validation is unaffected). Plain
+      // HTTP speaks proxy-style absolute-URI requests directly to the proxy.
+      const targetPort = url.port || (url.protocol === 'https:' ? 443 : 80);
+      if (url.protocol === 'https:') {
+        const tunnelSocket = await connectViaHttpProxy(proxyUrl, url.hostname, targetPort);
+        requestOptions = {
+          hostname: url.hostname,
+          port: targetPort,
+          path: url.pathname + url.search,
+          method,
+          headers,
+          createConnection: () => tunnelSocket,
+        };
+      } else {
+        mod = http;
+        requestOptions = {
+          hostname: proxyUrl.hostname,
+          port: Number(proxyUrl.port) || 80,
+          path: url.toString(),
+          method,
+          headers: { ...headers, Host: url.host },
+        };
+      }
+    } else {
+      const pinned = isPrivateSidecarFetch ? null : pickPinnedAddress(safety.resolvedAddresses);
+      requestOptions = {
+        hostname: url.hostname,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
+        path: url.pathname + url.search,
+        method,
+        headers,
+        // Default to IPv4 (broken-IPv6 servers like EIA/NASA FIRMS); when we
+        // pinned a specific address, use its family so http(s).request and the
+        // lookup callback agree.
+        family: pinned?.family ?? 4,
+      };
+      if (pinned) {
+        requestOptions.lookup = makePinnedLookup(pinned.address, pinned.family);
+      }
     }
     // Settle idempotently and reject on every stream event that can leave a
     // response mid-flight (upstream accepts the connection, sends headers,
@@ -361,7 +474,36 @@ function isPrivateIP(ip) {
   });
 }
 
-async function isSafeUrl(urlString) {
+// Protocol/credentials/literal-hostname checks that don't require a DNS
+// lookup. Always enforced, proxy or not. Returns:
+//   - { safe: false, reason } on a hard reject
+//   - { safe: true, resolvedAddresses } when the hostname is already an IP
+//     literal (nothing left to resolve)
+//   - null when the hostname needs DNS resolution to finish the check
+function isSafeUrlStructural(parsed) {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { safe: false, reason: 'Only http and https protocols are allowed' };
+  }
+  if (parsed.username || parsed.password) {
+    return { safe: false, reason: 'URLs with credentials are not allowed' };
+  }
+
+  const hostname = parsed.hostname;
+  if (hostname === 'localhost' || hostname === '[::1]') {
+    return { safe: false, reason: 'Requests to localhost are not allowed' };
+  }
+
+  const ipLiteral = hostname.replace(/^\[|\]$/g, '');
+  if (isPrivateIP(ipLiteral)) {
+    return { safe: false, reason: 'Requests to private/reserved IP addresses are not allowed' };
+  }
+  if (isIP(ipLiteral)) {
+    return { safe: true, resolvedAddresses: [ipLiteral] };
+  }
+  return null;
+}
+
+async function isSafeUrl(urlString, { skipDnsCheck = false } = {}) {
   let parsed;
   try {
     parsed = new URL(urlString);
@@ -369,30 +511,19 @@ async function isSafeUrl(urlString) {
     return { safe: false, reason: 'Invalid URL' };
   }
 
-  // Only allow http(s) protocols
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { safe: false, reason: 'Only http and https protocols are allowed' };
-  }
-
-  // Block URLs with credentials
-  if (parsed.username || parsed.password) {
-    return { safe: false, reason: 'URLs with credentials are not allowed' };
-  }
+  const structural = isSafeUrlStructural(parsed);
+  if (structural) return structural;
 
   const hostname = parsed.hostname;
 
-  // Quick-reject obvious private hostnames before DNS resolution
-  if (hostname === 'localhost' || hostname === '[::1]') {
-    return { safe: false, reason: 'Requests to localhost are not allowed' };
-  }
-
-  // Check if the hostname is already an IP literal
-  const ipLiteral = hostname.replace(/^\[|\]$/g, '');
-  if (isPrivateIP(ipLiteral)) {
-    return { safe: false, reason: 'Requests to private/reserved IP addresses are not allowed' };
-  }
-  if (isIP(ipLiteral)) {
-    return { safe: true, resolvedAddresses: [ipLiteral] };
+  // A configured outbound proxy makes its own connection decision for
+  // whatever the hostname resolves to on its side — our own DNS lookup
+  // here would only tell us what OUR resolver (which may be rewritten by
+  // the proxy's own TUN/fake-IP interception) thinks the address is, which
+  // is not meaningful for the DNS-rebinding check below. See the "Outbound
+  // proxy support" comment above assertSafeSidecarFetchUrl.
+  if (skipDnsCheck) {
+    return { safe: true, resolvedAddresses: [] };
   }
 
   // DNS resolution check — resolve the hostname and verify all resolved IPs
