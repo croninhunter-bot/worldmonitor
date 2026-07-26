@@ -362,5 +362,15 @@ export async function runBundle(label, sections, opts = {}) {
   if (failed === 0 && gracefulFailed > 0) {
     console.log(`[Bundle:${label}] ${gracefulFailed} graceful fetch skip(s), no hard failures — no data lost, exiting 0 (not a crash)`);
   }
-  process.exit(failed > 0 ? 1 : 0);
+  // process.exit() forces immediate termination without waiting for libuv to
+  // finish tearing down in-flight handles (closed child stdio pipes, the
+  // Redis-rest fetch keep-alive socket, spawnSeed's cleared-but-not-yet-freed
+  // timers). On Windows this races the handle-close bookkeeping and
+  // intermittently crashes the process with "Assertion failed:
+  // !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c" — reproduces
+  // even on a run where every section was skipped and no child was ever
+  // spawned, so it's this teardown race, not anything section-specific.
+  // Setting exitCode and returning lets the event loop drain naturally
+  // before Node exits with the same code.
+  process.exitCode = failed > 0 ? 1 : 0;
 }
