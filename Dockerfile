@@ -14,7 +14,13 @@ WORKDIR /app
 
 # Install root dependencies (layer-cached until package.json changes)
 COPY package.json package-lock.json ./
-RUN npm ci --ignore-scripts
+RUN npm config set registry https://registry.npmmirror.com \
+    && npm config set fetch-retries 10 \
+    && npm config set fetch-retry-mintimeout 20000 \
+    && npm config set fetch-retry-maxtimeout 120000 \
+    && npm config set fetch-timeout 600000 \
+    && npm config set maxsockets 4 \
+    && npm ci --ignore-scripts
 
 # Copy full source
 COPY . .
@@ -39,7 +45,13 @@ WORKDIR /app
 # final image.
 COPY docker/runtime-package.json ./package.json
 COPY docker/runtime-package-lock.json ./package-lock.json
-RUN npm ci --omit=dev --omit=optional --ignore-scripts
+RUN npm config set registry https://registry.npmmirror.com \
+    && npm config set fetch-retries 10 \
+    && npm config set fetch-retry-mintimeout 20000 \
+    && npm config set fetch-retry-maxtimeout 120000 \
+    && npm config set fetch-timeout 600000 \
+    && npm config set maxsockets 4 \
+    && npm ci --omit=dev --omit=optional --ignore-scripts
 
 # ── Stage 3: Runtime ─────────────────────────────────────────────────────────
 FROM node:24-alpine@sha256:a0b9bf06e4e6193cf7a0f58816cc935ff8c2a908f81e6f1a95432d679c54fbfd AS final
