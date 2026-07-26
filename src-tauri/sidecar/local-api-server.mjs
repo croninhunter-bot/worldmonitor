@@ -6,6 +6,7 @@ import dns from 'node:dns/promises';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import net, { isIP } from 'node:net';
+import tls from 'node:tls';
 import { promisify } from 'node:util';
 import { brotliCompress, gzipSync } from 'node:zlib';
 import path from 'node:path';
@@ -282,6 +283,34 @@ function connectViaHttpProxy(proxyUrl, targetHost, targetPort) {
   });
 }
 
+// https.request's default agent hardcodes tls.connect() as its own
+// createConnection — passing a raw post-CONNECT socket via the request
+// options does NOT make it perform a TLS handshake on top of it (the
+// bytes go out as plaintext and the response comes back as an opaque TLS
+// record, which the HTTP parser then rejects). The documented extension
+// point for this is overriding an Agent's own createConnection, which is
+// what https-proxy-agent-style libraries do; this is the same pattern
+// without pulling in that dependency (this file is deliberately
+// dependency-free — see the file-load comment in build-handlers.mjs).
+class ProxyHttpsAgent extends https.Agent {
+  constructor(proxyUrl) {
+    super({ keepAlive: false, maxSockets: 1 });
+    this.proxyUrl = proxyUrl;
+  }
+  createConnection(options, callback) {
+    connectViaHttpProxy(this.proxyUrl, options.hostname || options.host, options.port)
+      .then((tunnelSocket) => {
+        const tlsSocket = tls.connect({
+          socket: tunnelSocket,
+          servername: options.servername || options.hostname || options.host,
+        });
+        tlsSocket.once('error', (e) => callback(e));
+        tlsSocket.once('secureConnect', () => callback(null, tlsSocket));
+      })
+      .catch((err) => callback(err));
+  }
+}
+
 globalThis.fetch = async function ipv4Fetch(input, init) {
   const isRequest = input && typeof input === 'object' && 'url' in input;
   let url;
@@ -310,20 +339,20 @@ globalThis.fetch = async function ipv4Fetch(input, init) {
     if (proxyUrl) {
       // Proxied path: the proxy owns DNS resolution and the outbound TCP
       // connection, so there's no address left for us to pin. HTTPS tunnels
-      // through the proxy via CONNECT and lets mod.request perform the TLS
-      // handshake on top of that tunnel (hostname/port/SNI still target the
-      // real destination, so certificate validation is unaffected). Plain
-      // HTTP speaks proxy-style absolute-URI requests directly to the proxy.
+      // through the proxy via CONNECT, then does its own TLS handshake on
+      // top of that tunnel via ProxyHttpsAgent (hostname/SNI still target
+      // the real destination, so certificate validation is unaffected).
+      // Plain HTTP speaks proxy-style absolute-URI requests directly to
+      // the proxy — no tunnel or TLS involved.
       const targetPort = url.port || (url.protocol === 'https:' ? 443 : 80);
       if (url.protocol === 'https:') {
-        const tunnelSocket = await connectViaHttpProxy(proxyUrl, url.hostname, targetPort);
         requestOptions = {
           hostname: url.hostname,
           port: targetPort,
           path: url.pathname + url.search,
           method,
           headers,
-          createConnection: () => tunnelSocket,
+          agent: new ProxyHttpsAgent(proxyUrl),
         };
       } else {
         mod = http;
