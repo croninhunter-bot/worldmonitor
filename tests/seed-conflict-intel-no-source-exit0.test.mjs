@@ -72,12 +72,16 @@ afterEach(() => {
 });
 
 async function runWithExitTrap(fn) {
+  const originalExitCode = process.exitCode;
+  process.exitCode = undefined;
   try {
     await fn();
-    return null;
+    return process.exitCode ?? null;
   } catch (err) {
     if (!String(err.message).startsWith('__test_exit__:')) throw err;
     return err.exitCode;
+  } finally {
+    process.exitCode = originalExitCode;
   }
 }
 

@@ -87,6 +87,8 @@ describe('runSeed emptyDataIsFailure branch (behavioral)', () => {
 
   it('emptyDataIsFailure:true — does NOT write seed-meta and exits non-zero', async () => {
     stubExit();
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     let exitCode = null;
     try {
       await runSeed(domain, resource, canonicalKey, async () => ({ countries: {} }), {
@@ -94,9 +96,12 @@ describe('runSeed emptyDataIsFailure branch (behavioral)', () => {
         ttlSeconds: 3600,
         emptyDataIsFailure: true,
       });
+      exitCode = process.exitCode ?? null;
     } catch (err) {
       if (!(err instanceof ExitCalled)) throw err;
       exitCode = err.code;
+    } finally {
+      process.exitCode = originalExitCode;
     }
 
     assert.equal(exitCode, 1, 'strict-floor path must exit(1) so _bundle-runner counts failed++');
@@ -109,6 +114,8 @@ describe('runSeed emptyDataIsFailure branch (behavioral)', () => {
 
   it('emptyDataIsFailure:false (default) — DOES write seed-meta and exits zero', async () => {
     stubExit();
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     let exitCode = null;
     try {
       await runSeed(domain, resource, canonicalKey, async () => ({ countries: {} }), {
@@ -116,9 +123,12 @@ describe('runSeed emptyDataIsFailure branch (behavioral)', () => {
         ttlSeconds: 3600,
         // emptyDataIsFailure omitted — default quiet-period behavior
       });
+      exitCode = process.exitCode ?? null;
     } catch (err) {
       if (!(err instanceof ExitCalled)) throw err;
       exitCode = err.code;
+    } finally {
+      process.exitCode = originalExitCode;
     }
 
     assert.equal(exitCode, 0, 'default path exits(0) — quiet-period seeders must not spam bundle failures');

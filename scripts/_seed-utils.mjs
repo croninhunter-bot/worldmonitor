@@ -11,13 +11,30 @@ import { flushPendingLlmEvents } from './lib/llm-telemetry.cjs';
 import { buildEnvelope, unwrapEnvelope } from './_seed-envelope-source.mjs';
 import { resolveRecordCount } from './_seed-contract.mjs';
 
+// A control-flow-only signal, never a real error. Thrown by
+// exitAfterTelemetryFlush (and the early lock-skip checks in runSeed) to
+// unwind out of runSeed's nested try/catch blocks up to the top-level
+// wrapper below, which sets process.exitCode and lets the event loop drain
+// naturally instead of calling process.exit(). process.exit() forces
+// immediate termination without waiting for libuv to finish tearing down
+// in-flight handles (the just-completed fetch's keep-alive socket, timers),
+// which intermittently crashes on Windows with "Assertion failed:
+// !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c" — see the
+// _bundle-runner.mjs fix this mirrors.
+class SeedExitSignal extends Error {
+  constructor(code) {
+    super('seed-exit');
+    this.code = code;
+  }
+}
+
 // process.exit does not drain in-flight promises — drain any fire-and-forget
 // llm_call telemetry first (bounded by its 1.5s fetch timeout; a no-op when
 // nothing is pending). Used by every runSeed exit reachable after fetchFn,
 // where seeder LLM calls may have emitted events (#4954 review).
 async function exitAfterTelemetryFlush(code) {
   try { await flushPendingLlmEvents(); } catch { /* never block exit */ }
-  process.exit(code);
+  throw new SeedExitSignal(code);
 }
 
 const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
@@ -1552,7 +1569,23 @@ export function raceFetchDeadline(promise, ms, label) {
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
 }
 
-export async function runSeed(domain, resource, canonicalKey, fetchFn, opts = {}) {
+// Thin wrapper: catches SeedExitSignal from anywhere in _runSeedImpl (thrown
+// by exitAfterTelemetryFlush and the lock-skip checks) and converts it to a
+// plain process.exitCode + return, instead of the process.exit() call those
+// sites used to make directly. See SeedExitSignal's comment for why.
+export async function runSeed(...args) {
+  try {
+    return await _runSeedImpl(...args);
+  } catch (err) {
+    if (err instanceof SeedExitSignal) {
+      process.exitCode = err.code;
+      return;
+    }
+    throw err;
+  }
+}
+
+async function _runSeedImpl(domain, resource, canonicalKey, fetchFn, opts = {}) {
   const {
     validateFn,
     ttlSeconds,
@@ -1620,11 +1653,11 @@ export async function runSeed(domain, resource, canonicalKey, fetchFn, opts = {}
     label: `${domain}:${resource}`,
   });
   if (lockResult.skipped) {
-    process.exit(0);
+    throw new SeedExitSignal(0);
   }
   if (!lockResult.locked) {
     console.log('  SKIPPED: another seed run in progress');
-    process.exit(0);
+    throw new SeedExitSignal(0);
   }
 
   // SIGTERM handler — installed BEFORE fetch and KEPT installed through
