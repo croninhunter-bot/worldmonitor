@@ -200,10 +200,14 @@ describe('runSeed boundary — publish-path freshness fields (#3788 review round
   });
 
   async function runWithExitTrap(fn) {
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     try {
       await fn();
     } catch (err) {
       if (!String(err.message).startsWith('__test_exit__:')) throw err;
+    } finally {
+      process.exitCode = originalExitCode;
     }
   }
 

@@ -69,13 +69,16 @@ describe('runSeed fetch-phase deadline (issue #4786)', () => {
     console.log = () => {};
     console.error = () => {};
     process.exit = (code) => { throw Object.assign(new Error('__EXIT__'), { __exit: true, code }); };
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     try {
       await runSeed('test', 'deadline', 'test:deadline:v1', fetchFn, opts);
-      return null; // returned without exiting — unexpected
+      return process.exitCode ?? null;
     } catch (err) {
       if (err?.__exit) return err.code;
       throw err;
     } finally {
+      process.exitCode = originalExitCode;
       process.exit = realExit;
       globalThis.fetch = realFetch;
       console.log = realLog;
