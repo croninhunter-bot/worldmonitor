@@ -1569,7 +1569,12 @@ export class App {
     await this.panelLayout.init();
     markLcpDebug('wm:layout:init-complete');
     this.eventHandlers.setupSearchControls();
-    showProBanner(this.state.container);
+    // Self-hosted instances with no intention of ever subscribing can opt out
+    // of the marketing surface entirely (VITE_HIDE_MARKETING_UI in .env) —
+    // the banner component itself is untouched, this just never mounts it.
+    if (import.meta.env.VITE_HIDE_MARKETING_UI !== 'true') {
+      showProBanner(this.state.container);
+    }
     this.updateConnectivityUi();
     window.addEventListener('online', this.handleConnectivityChange);
     window.addEventListener('offline', this.handleConnectivityChange);
