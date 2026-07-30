@@ -202,7 +202,11 @@ describe('getChinaMacroSnapshot seeded RPC', () => {
 
   it('recomputes content freshness before deciding launch readiness', async () => {
     configureRedis();
-    Date.now = () => Date.parse('2026-08-16T00:00:00.000Z');
+    // ~21.4 days past retrieval (same delta the old fixed 2026-08-16 date
+    // encoded relative to the fixture's old fixed retrieval time), now
+    // relative to retrievalTime so it stays valid as that anchor tracks
+    // Date.now() at fixture-build time.
+    Date.now = () => Date.parse(retrievalTime) + 1_848_600_000;
     globalThis.fetch = (async () => redisResponse(await macroSnapshot(), calendar)) as typeof fetch;
 
     const response = await getChinaMacroSnapshot({} as never, {});
