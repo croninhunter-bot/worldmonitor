@@ -114,10 +114,15 @@ describe('MacroTilesPanel China launch surface', () => {
   });
 
   it('recomputes independent transport and content freshness at the read boundary', async () => {
+    // Offsets from freshNow (retrieval time), not fixed calendar dates —
+    // freshNow tracks CHINA_MACRO_FIXTURE_RETRIEVAL_TIME's now-Date.now()-based
+    // anchor, so these stay "N ms past retrieval" regardless of run date.
+    // Values preserve the original fixed-date deltas (4 days 1 minute for
+    // transport staleness; ~21.4 days for content staleness).
     const transportLate = normalizeHydratedChina(
       await buildOfficialChinaMacroFixture(),
       calendar,
-      Date.parse('2026-07-29T14:31:00.000Z'),
+      freshNow + 345_660_000,
     );
     assert.ok(transportLate);
     assert.equal(transportLate.launchReady, false);
@@ -134,7 +139,7 @@ describe('MacroTilesPanel China launch surface', () => {
     const contentLate = normalizeHydratedChina(
       await buildOfficialChinaMacroFixture(),
       calendar,
-      Date.parse('2026-08-16T00:00:00.000Z'),
+      freshNow + 1_848_600_000,
     );
     assert.ok(contentLate);
     assert.equal(contentLate.launchReady, false);

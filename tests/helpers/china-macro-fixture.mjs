@@ -16,7 +16,12 @@ const routes = new Map([
   ['https://www.safe.gov.cn/safe/2026/0717/27704.html', fixture('safe-settlement.html')],
 ]);
 
-export const CHINA_MACRO_FIXTURE_RETRIEVAL_TIME = '2026-07-25T14:30:00.000Z';
+// Anchored to "now" (not a fixed past date) so this fixture never ages past
+// CHINA_MACRO_MAX_TRANSPORT_AGE_MIN (3 days) and starts failing freshness
+// assertions on its own — the mocked press-release routes below are static
+// regardless of what "now" resolves to, as long as it's after their July
+// 2026 fixture content dates, which any real run date always is.
+export const CHINA_MACRO_FIXTURE_RETRIEVAL_TIME = new Date(Date.now() - 60_000).toISOString();
 
 export const CHINA_MACRO_FIXTURE_SERIES_IDS = Object.freeze([
   'nbs_industrial_value_added_yoy',
